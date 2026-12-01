@@ -1,10 +1,11 @@
 # @package wandb
-# Weights & Biases integration — disabled by default.
+# Weights & Biases integration — disabled by default for local debug.
 # Enable via CLI: wandb.enabled=true
+# Personal project (raphaelpellegrin): https://wandb.ai/raphaelpellegrin/Graph-signal-diffusion
 # For sweeps, see configs/sweep_selector_temperature.yaml
 enabled: false
-project: "graph-signal-diffusion"
-entity: null   # set your own wandb entity; null = personal default
+project: "Graph-signal-diffusion"
+entity: "raphaelpellegrin"
 group: null        # group related runs (e.g., same experiment, different seeds)  All runs from the same sweep share a group name, making it easy to compare different hyperparameter configurations side-by-side
 tags: []           # list of tags for filtering on the dashboard
 notes: null        # freeform notes shown on the run page

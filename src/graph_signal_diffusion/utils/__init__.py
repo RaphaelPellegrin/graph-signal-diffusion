@@ -12,6 +12,13 @@ from .wandb_context import (
     merge_wandb_context,
     shorten,
 )
+from .wandb_run import (
+    DEFAULT_ENTITY,
+    DEFAULT_PROJECT,
+    init_wandb_run,
+    log_metrics,
+    log_summary,
+)
 
 __all__ = [
     'clone_batch_graphs',
@@ -20,6 +27,11 @@ __all__ = [
     'build_wandb_context',
     'merge_wandb_context',
     'shorten',
+    'DEFAULT_ENTITY',
+    'DEFAULT_PROJECT',
+    'init_wandb_run',
+    'log_metrics',
+    'log_summary',
 ]
 
 if __name__ == '__main__':

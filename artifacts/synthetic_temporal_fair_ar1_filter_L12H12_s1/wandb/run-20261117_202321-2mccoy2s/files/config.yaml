@@ -1,0 +1,148 @@
+_wandb:
+    value:
+        cli_version: 0.30.0
+        e:
+            rdgs6lq7fgqr3itfgzuxoy1115z0hxvv:
+                apple:
+                    ecpuCores: 4
+                    gpuCores: 30
+                    macModel: Mac15,10
+                    memoryGb: 36
+                    name: Apple M3 Max
+                    pcpuCores: 10
+                    ramTotalBytes: "38654705664"
+                    swapTotalBytes: "4294967296"
+                args:
+                    - --device
+                    - mps
+                    - --seed
+                    - "1"
+                    - --process
+                    - ar1_filter
+                    - --past-window
+                    - "12"
+                    - --future-window
+                    - "12"
+                    - --epochs-joint
+                    - "300"
+                    - --epochs-h1
+                    - "300"
+                    - --num-timesteps
+                    - "500"
+                    - --sampling-timesteps
+                    - "50"
+                    - --n-samples
+                    - "50"
+                    - --max-train-windows
+                    - "1024"
+                    - --max-test-windows
+                    - "128"
+                    - --base-channels
+                    - "32"
+                    - --wandb
+                    - --wandb-group
+                    - synthetic_temporal_fair
+                    - --wandb-project
+                    - Graph-signal-diffusion
+                    - --wandb-entity
+                    - raphaelpellegrin
+                    - --out-dir
+                    - artifacts/synthetic_temporal_fair_ar1_filter_L12H12_s1
+                codePath: scripts/run_synthetic_temporal_stitch.py
+                codePathLocal: scripts/run_synthetic_temporal_stitch.py
+                cpu_count: 14
+                cpu_count_logical: 14
+                disk:
+                    /:
+                        total: "1995218165760"
+                        used: "1432181293056"
+                email: raphael.pellegrin74@gmail.com
+                executable: /Users/pellegrinraphael/anaconda3/envs/gsd/bin/python
+                git:
+                    commit: e190152bf1088a40fe0295e0144c1ec284d458c7
+                    remote: https://github.com/yigit-uslu/graph-signal-diffusion.git
+                host: Pellegrins-MacBook-Pro.local
+                memory:
+                    total: "38654705664"
+                os: macOS-26.5.2-arm64-i386-64bit
+                program: /Users/pellegrinraphael/Desktop/Academic_Research/Repos_Diffusion/graph-signal-diffusion/scripts/run_synthetic_temporal_stitch.py
+                python: CPython 3.11.16
+                root: artifacts/synthetic_temporal_fair_ar1_filter_L12H12_s1
+                startedAt: "2026-11-18T01:23:21.230384Z"
+                writerId: rdgs6lq7fgqr3itfgzuxoy1115z0hxvv
+        m: []
+        python_version: 3.11.16
+        t:
+            "1":
+                - 1
+                - 77
+            "2":
+                - 1
+                - 77
+            "3":
+                - 2
+                - 13
+                - 15
+                - 16
+                - 61
+                - 62
+            "4": 3.11.16
+            "5": 0.30.0
+            "12": 0.30.0
+            "13": darwin-arm64
+alpha:
+    value: 0.3
+base_channels:
+    value: 32
+batch_size:
+    value: 16
+device:
+    value: mps
+epochs_h1:
+    value: 300
+epochs_joint:
+    value: 300
+future_window:
+    value: 12
+gvar_coef_lag1:
+    value: 0.55
+gvar_coef_lag2:
+    value: 0.2
+heat_gamma:
+    value: 0.25
+log_every:
+    value: 5
+lr:
+    value: 0.0001
+max_test_windows:
+    value: 128
+max_train_windows:
+    value: 1024
+n_samples:
+    value: 50
+noise_scale:
+    value: 0.35
+num_nodes:
+    value: 20
+num_timesteps:
+    value: 500
+out_dir:
+    value: artifacts/synthetic_temporal_fair_ar1_filter_L12H12_s1
+past_window:
+    value: 12
+process:
+    value: ar1_filter
+sampling_timesteps:
+    value: 50
+seed:
+    value: 1
+wandb:
+    value: true
+wandb_entity:
+    value: raphaelpellegrin
+wandb_group:
+    value: synthetic_temporal_fair
+wandb_project:
+    value: Graph-signal-diffusion
+wave_speed:
+    value: 0.25

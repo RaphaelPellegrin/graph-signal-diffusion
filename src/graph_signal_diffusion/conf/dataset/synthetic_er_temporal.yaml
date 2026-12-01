@@ -1,0 +1,52 @@
+# @package dataset
+name: synthetic_er_temporal
+_target_: graph_signal_diffusion.datasets.synthetic_er_temporal.datamodule.SyntheticERTemporalBuilder
+
+batch_size: 16
+batch_size_val: 8
+num_workers: 0
+pin_memory: false
+persistent_workers: false
+drop_last: true
+
+# Fixed-size ER graphs (Molène-like: one graph family, windowed series)
+num_nodes: [20]
+mean_degree_range: [3.0, 6.0]
+filter_types: [0]
+graph_model: er
+num_train_graphs: 4
+num_val_graphs: 2
+num_test_graphs: 2
+num_train_val_graphs: 1
+trajectories_per_graph: 2
+trajectory_length: 256
+burn_in: 50
+
+# AR law: x_t = (1-α) x_{t-1} + H_τ(G) w_t
+alpha: 0.3
+filter_order: 2
+sum_scale: 8.0
+filter_family: poly
+heat_time: 1.0
+noise: gaussian
+source_prob: 0.1
+gso_scale: 1.0
+graph_seed: 0
+signal_seed: 1
+
+# Molène-style windows
+past_window: 12
+future_window: 12
+train_stride: 1
+eval_stride: ${.future_window}
+max_train_windows: 512
+max_val_windows: 64
+max_test_windows: 64
+max_train_val_windows: 32
+
+n_samples_per_input: ${oc.select:trainer.n_samples_per_input, 1}
+normalize: false
+model_in_timesteps: ${.future_window}
+model_obs_timesteps: ${.past_window}
+model_out_timesteps: ${.future_window}
+model_cond_channels: 1

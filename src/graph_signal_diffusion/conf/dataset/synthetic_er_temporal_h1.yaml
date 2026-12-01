@@ -1,0 +1,7 @@
+# @package dataset
+defaults:
+  - synthetic_er_temporal
+
+# H=1 head for AR stitch (same past window L=12)
+future_window: 1
+eval_stride: 1

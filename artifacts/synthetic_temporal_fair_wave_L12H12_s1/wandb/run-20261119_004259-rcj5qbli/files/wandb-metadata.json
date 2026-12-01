@@ -1,0 +1,75 @@
+{
+  "os":  "macOS-26.5.2-arm64-i386-64bit",
+  "python":  "CPython 3.11.16",
+  "startedAt":  "2026-11-19T05:42:59.984010Z",
+  "args":  [
+    "--device",
+    "mps",
+    "--seed",
+    "1",
+    "--process",
+    "wave",
+    "--past-window",
+    "12",
+    "--future-window",
+    "12",
+    "--epochs-joint",
+    "300",
+    "--epochs-h1",
+    "300",
+    "--num-timesteps",
+    "500",
+    "--sampling-timesteps",
+    "50",
+    "--n-samples",
+    "50",
+    "--max-train-windows",
+    "1024",
+    "--max-test-windows",
+    "128",
+    "--base-channels",
+    "32",
+    "--wandb",
+    "--wandb-group",
+    "synthetic_temporal_fair",
+    "--wandb-project",
+    "Graph-signal-diffusion",
+    "--wandb-entity",
+    "raphaelpellegrin",
+    "--out-dir",
+    "artifacts/synthetic_temporal_fair_wave_L12H12_s1"
+  ],
+  "program":  "/Users/pellegrinraphael/Desktop/Academic_Research/Repos_Diffusion/graph-signal-diffusion/scripts/run_synthetic_temporal_stitch.py",
+  "codePath":  "scripts/run_synthetic_temporal_stitch.py",
+  "codePathLocal":  "scripts/run_synthetic_temporal_stitch.py",
+  "git":  {
+    "remote":  "https://github.com/yigit-uslu/graph-signal-diffusion.git",
+    "commit":  "e190152bf1088a40fe0295e0144c1ec284d458c7"
+  },
+  "email":  "raphael.pellegrin74@gmail.com",
+  "root":  "artifacts/synthetic_temporal_fair_wave_L12H12_s1",
+  "host":  "Pellegrins-MacBook-Pro.local",
+  "executable":  "/Users/pellegrinraphael/anaconda3/envs/gsd/bin/python",
+  "cpu_count":  14,
+  "cpu_count_logical":  14,
+  "disk":  {
+    "/":  {
+      "total":  "1995218165760",
+      "used":  "1453005606912"
+    }
+  },
+  "memory":  {
+    "total":  "38654705664"
+  },
+  "apple":  {
+    "name":  "Apple M3 Max",
+    "ecpuCores":  4,
+    "pcpuCores":  10,
+    "gpuCores":  30,
+    "memoryGb":  36,
+    "swapTotalBytes":  "11811160064",
+    "ramTotalBytes":  "38654705664",
+    "macModel":  "Mac15,10"
+  },
+  "writerId":  "8wraxc0zzddxtgwyaqrgv3l0ooq1u9n1"
+}
