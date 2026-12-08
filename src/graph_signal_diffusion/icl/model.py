@@ -1,16 +1,12 @@
 """PhysICL-inspired ICL model for windowed continuous graph signals.
 
-Architecture (scaffold):
+Architecture:
 
 1. **Window encoder** — MLP over past (and future for support) → node features.
-2. **Graph mixer** — shared message-passing over ``G`` within each window.
-3. **ICL transformer** — tokens = windows; queries attend only to support
-   (TabPFN / TabICL / PhysICL training-rows-only mask).
+2. **Graph mixer** (optional) — shared message-passing over ``G`` within each window.
+3. **ICL transformer** — tokens = windows; queries attend only to support / null
+   (TabPFN / TabICL / PhysICL training-rows-only mask). Variable ``K`` is supported.
 4. **Readout** — MLP maps query tokens (+ query past) → continuous ``[N, H]``.
-
-This is intentionally smaller than PhysICL (no mesh patches / quantiles) but
-keeps the same episode protocol: frozen weights, variable ``K``, graph ``G``
-inside the model.
 """
 
 from __future__ import annotations
@@ -34,17 +30,19 @@ class GraphSignalICLConfig:
         d_model: Token / hidden width.
         n_heads: Attention heads in the ICL transformer.
         n_icl_layers: Number of ICL transformer blocks.
-        n_gnn_layers: Message-passing depth per window.
+        n_gnn_layers: Message-passing depth per window (ignored if ``use_gnn`` is false).
         dropout: Dropout probability.
+        use_gnn: If false, skip graph mixing (structure-blind ablation).
     """
 
     past_window: int = 12
     future_window: int = 12
-    d_model: int = 64
+    d_model: int = 96
     n_heads: int = 4
-    n_icl_layers: int = 2
+    n_icl_layers: int = 3
     n_gnn_layers: int = 2
     dropout: float = 0.1
+    use_gnn: bool = True
 
 
 class _GraphConv(nn.Module):
@@ -64,18 +62,32 @@ class _GraphConv(nn.Module):
         """Apply one graph convolution on a single graph.
 
         Args:
-            x: Node features ``[N, D]``.
+            x: Node features ``[N, D]`` or batched ``[W, N, D]``.
             edge_index: ``[2, E]`` long tensor.
             edge_weight: Optional ``[E]`` weights (default ones).
 
         Returns:
-            Updated features ``[N, D]``.
+            Updated features with the same shape as ``x``.
         """
+        if x.dim() == 2:
+            return self._forward_single(x, edge_index, edge_weight)
+        if x.dim() != 3:
+            raise ValueError(f"expected [N,D] or [W,N,D], got {tuple(x.shape)}")
+        # Batched windows sharing one graph: apply the same edges per window.
+        outs = [self._forward_single(x[w], edge_index, edge_weight) for w in range(x.shape[0])]
+        return torch.stack(outs, dim=0)
+
+    def _forward_single(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_weight: Tensor | None,
+    ) -> Tensor:
+        """Graph conv on one ``[N, D]`` feature matrix."""
         n_nodes = x.shape[0]
         row, col = edge_index[0], edge_index[1]
         if edge_weight is None:
             edge_weight = torch.ones(row.shape[0], dtype=x.dtype, device=x.device)
-        # Symmetric degree normalization.
         deg = torch.zeros(n_nodes, dtype=x.dtype, device=x.device)
         deg.scatter_add_(0, row, edge_weight)
         deg_inv_sqrt = deg.clamp(min=1e-6).pow(-0.5)
@@ -94,21 +106,30 @@ class GraphSignalICL(nn.Module):
     """
 
     def __init__(self, config: GraphSignalICLConfig) -> None:
-        """Build encoders, GNN stack, ICL transformer, and readout."""
+        """Build encoders, optional GNN stack, ICL transformer, and readout."""
         super().__init__()
         self.config = config
         d = int(config.d_model)
         l = int(config.past_window)
         h = int(config.future_window)
+        if d % int(config.n_heads) != 0:
+            raise ValueError(f"d_model={d} must be divisible by n_heads={config.n_heads}")
 
-        # Past always present; future channels zero-filled for queries.
         self.past_proj = nn.Linear(l, d)
         self.future_proj = nn.Linear(h, d)
         self.role_embed = nn.Embedding(2, d)  # 0=support, 1=query
         self.has_label_embed = nn.Embedding(2, d)  # 1 iff future observed
+        self.use_gnn = bool(config.use_gnn)
 
-        self.gnn_layers = nn.ModuleList([_GraphConv(d) for _ in range(int(config.n_gnn_layers))])
-        self.gnn_norms = nn.ModuleList([nn.LayerNorm(d) for _ in range(int(config.n_gnn_layers))])
+        n_gnn = int(config.n_gnn_layers) if self.use_gnn else 0
+        self.gnn_layers = nn.ModuleList([_GraphConv(d) for _ in range(n_gnn)])
+        self.gnn_norms = nn.ModuleList([nn.LayerNorm(d) for _ in range(n_gnn)])
+        # Structure-blind residual MLP when GNN is ablated (keeps capacity similar).
+        self.blind_mlp = (
+            nn.Identity()
+            if self.use_gnn
+            else nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
+        )
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=d,
@@ -151,33 +172,31 @@ class GraphSignalICL(nn.Module):
         Returns:
             Tokens ``[W, N, D]``.
         """
-        w, n, _ = past.shape
-        d = self.config.d_model
+        w, _n, _ = past.shape
         device = past.device
-        h = past.new_zeros(w, n, self.config.future_window) if future is None else future
-        tokens = self.past_proj(past) + self.future_proj(h)
+        fut = past.new_zeros(w, past.shape[1], self.config.future_window) if future is None else future
+        tokens = self.past_proj(past) + self.future_proj(fut)
         role = torch.full((w,), 1 if is_query else 0, dtype=torch.long, device=device)
-        has_label = torch.full(
-            (w,),
-            0 if is_query else 1,
-            dtype=torch.long,
-            device=device,
-        )
+        has_label = torch.full((w,), 0 if is_query else 1, dtype=torch.long, device=device)
         tokens = tokens + self.role_embed(role)[:, None, :] + self.has_label_embed(has_label)[:, None, :]
 
-        # Message passing per window (shared G).
-        out = tokens.new_zeros(w, n, d)
-        for wi in range(w):
-            x = tokens[wi]
+        if self.use_gnn and len(self.gnn_layers) > 0:
+            x = tokens
             for conv, norm in zip(self.gnn_layers, self.gnn_norms, strict=True):
                 x = norm(x + F.gelu(conv(x, edge_index, edge_weight)))
-            out[wi] = x
-        return out
+            return x
+        return tokens + self.blind_mlp(tokens)
 
     def _icl_mask(self, n_support: int, n_query: int, device: torch.device) -> Tensor:
-        """Build an attention mask: queries see support (+ null), not other queries.
+        """Build a context-only attention mask (PhysICL / TabICL style).
 
-        Layout of sequence: ``[null, support_0..K-1, query_0..Q-1]``.
+        Layout: ``[null, support_0..K-1, query_0..Q-1]``.
+
+        Rules:
+        * Support tokens attend to null + support only (not queries).
+        * Query tokens attend to null + support only (not other queries).
+        * Null may attend to null + support (not queries), so it stays a
+          context summary rather than a query leak.
 
         Args:
             n_support: ``K``.
@@ -185,22 +204,20 @@ class GraphSignalICL(nn.Module):
             device: Target device.
 
         Returns:
-            Additive float mask ``[T, T]`` (0 = allow, ``-inf`` = block) for
-            ``nn.TransformerEncoder``.
+            Additive float mask ``[T, T]`` (0 = allow, ``-inf`` = block).
         """
         t = 1 + n_support + n_query
-        # PyTorch TransformerEncoder uses src_mask with True = blocked when bool,
-        # or additive float. Use float additive for clarity.
         mask = torch.zeros(t, t, device=device)
-        # Queries cannot attend to other queries (or themselves as label sources).
         q0 = 1 + n_support
+        # Nobody attends to queries (context-only / training-rows-only).
         if n_query > 0:
-            mask[q0:, q0:] = float("-inf")
-            # Queries may attend to null + all support.
-            # Support may attend to null + all support (not queries).
-        if n_support > 0:
-            mask[1:q0, q0:] = float("-inf")
-        # Null attends to everyone (including queries) — harmless; keep open.
+            mask[:, q0:] = float("-inf")
+            # Queries still need to attend to themselves for residual paths in
+            # some implementations; TransformerEncoder with norm_first mixes via
+            # residual, so blocking query↔query is correct for ICL.
+            # Re-allow diagonal for query tokens so self-attention softmax is defined.
+            for i in range(q0, t):
+                mask[i, i] = 0.0
         return mask
 
     def forward(
@@ -233,25 +250,29 @@ class GraphSignalICL(nn.Module):
         if k > 0:
             pieces.append(
                 self._encode_windows(
-                    support_past, support_future, is_query=False, edge_index=edge_index, edge_weight=edge_weight
+                    support_past,
+                    support_future,
+                    is_query=False,
+                    edge_index=edge_index,
+                    edge_weight=edge_weight,
                 )
             )
         pieces.append(
             self._encode_windows(
-                query_past, None, is_query=True, edge_index=edge_index, edge_weight=edge_weight
+                query_past,
+                None,
+                is_query=True,
+                edge_index=edge_index,
+                edge_weight=edge_weight,
             )
         )
         window_tokens = torch.cat(pieces, dim=0)  # [K+Q, N, D]
 
-        # ICL over windows, independently per node (shared weights).
-        # Sequence: null + windows → [N, 1+K+Q, D]
         null = self.null_token.expand(n, 1, -1)
         seq = torch.cat([null, window_tokens.transpose(0, 1)], dim=1)
         attn_mask = self._icl_mask(k, q, device=device)
-        encoded = self.icl(seq, mask=attn_mask)  # [N, 1+K+Q, D]
-        query_tok = encoded[:, 1 + k :, :]  # [N, Q, D]
-        query_tok = query_tok.transpose(0, 1)  # [Q, N, D]
-
+        encoded = self.icl(seq, mask=attn_mask)
+        query_tok = encoded[:, 1 + k :, :].transpose(0, 1)  # [Q, N, D]
         readout_in = torch.cat([query_tok, query_past], dim=-1)
         return self.readout(readout_in)
 
@@ -281,9 +302,8 @@ class GraphSignalICL(nn.Module):
         outs: list[Tensor] = []
         for i in range(b):
             ei = edge_index[i] if edge_index.dim() == 3 else edge_index
-            ew: Tensor | None
             if edge_weight is None:
-                ew = None
+                ew: Tensor | None = None
             elif edge_weight.dim() == 2:
                 ew = edge_weight[i]
             else:

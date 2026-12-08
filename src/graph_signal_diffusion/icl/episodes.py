@@ -280,18 +280,25 @@ class SyntheticEpisodeSampler:
         )
 
 
-class MoleneWindowBank:
-    """Build Molène train-context / test-query ICL episodes from on-disk npy files.
+# Exact GSD / TabICL / TimeXer Molène timestep borders → 498 / 51 / 126 windows.
+MOLENE_NUM_TRAIN_STEPS: int = 521
+MOLENE_NUM_VAL_STEPS: int = 74
+MOLENE_NUM_TEST_STEPS: int = 149
 
-    Protocol (temporal transfer, no finetune):
-    train windows supply labeled context; test pasts are queries.
+
+class MoleneWindowBank:
+    """Molène train-context / query ICL bank matching the TabICL protocol.
+
+    Chronological non-overlapping borders: **521 / 74 / 149** timesteps →
+    **498 / 51 / 126** windows at ``L=H=12``, stride 1. Context = train
+    windows; queries = val or test pasts. Model tensors are train-standardized;
+    ``inverse_transform`` maps predictions back to °C.
 
     Args:
         data_dir: Directory with ``values.npy``, ``adj.npy``, optional ``mask.npy``.
         past_window: ``L`` (default 12).
         future_window: ``H`` (default 12).
-        train_frac: Fraction of time used for train / context windows.
-        stride: Sliding-window stride.
+        stride: Sliding-window stride inside each split (default 1).
     """
 
     def __init__(
@@ -299,10 +306,9 @@ class MoleneWindowBank:
         data_dir: str | Path,
         past_window: int = 12,
         future_window: int = 12,
-        train_frac: float = 0.7,
-        stride: int = 12,
+        stride: int = 1,
     ) -> None:
-        """Load Molène arrays and precompute window banks."""
+        """Load Molène arrays and precompute window banks in °C + z-score."""
         root = Path(data_dir)
         values = np.load(root / "values.npy")  # [T, N, F]
         if values.ndim == 3:
@@ -311,7 +317,6 @@ class MoleneWindowBank:
         mask_path = root / "mask.npy"
         if mask_path.exists():
             obs = np.load(mask_path).astype(bool)
-            # Fill missing with node-wise train means later; mark NaN for now.
             values = values.astype(np.float32).copy()
             values[~obs] = np.nan
         else:
@@ -322,73 +327,129 @@ class MoleneWindowBank:
         self.stride = int(stride)
         self.num_nodes = int(values.shape[1])
         t_len = int(values.shape[0])
-        split = int(t_len * float(train_frac))
+        if t_len < MOLENE_NUM_TRAIN_STEPS + MOLENE_NUM_VAL_STEPS + MOLENE_NUM_TEST_STEPS:
+            raise RuntimeError(f"Molène length {t_len} shorter than 521+74+149")
 
-        # Impute NaNs with train-period node means, then standardize on train.
-        train_slice = values[:split]
+        self.train_border = (0, MOLENE_NUM_TRAIN_STEPS)
+        self.val_border = (
+            MOLENE_NUM_TRAIN_STEPS,
+            MOLENE_NUM_TRAIN_STEPS + MOLENE_NUM_VAL_STEPS,
+        )
+        self.test_border = (
+            MOLENE_NUM_TRAIN_STEPS + MOLENE_NUM_VAL_STEPS,
+            MOLENE_NUM_TRAIN_STEPS + MOLENE_NUM_VAL_STEPS + MOLENE_NUM_TEST_STEPS,
+        )
+
+        train_slice = values[self.train_border[0] : self.train_border[1]]
         node_mean = np.nanmean(train_slice, axis=0)
-        node_mean = np.where(np.isfinite(node_mean), node_mean, 0.0)
+        node_mean = np.where(np.isfinite(node_mean), node_mean, 0.0).astype(np.float32)
         filled = values.copy()
         nan_idx = ~np.isfinite(filled)
         filled[nan_idx] = np.take(node_mean, np.where(nan_idx)[1])
-        std = np.nanstd(filled[:split], axis=0)
-        std = np.where(std < 1e-6, 1.0, std)
+        std = np.nanstd(filled[self.train_border[0] : self.train_border[1]], axis=0)
+        std = np.where(std < 1e-6, 1.0, std).astype(np.float32)
+        self.node_mean = node_mean
+        self.node_std = std
+        self.values_celsius = filled.astype(np.float32)
         self.values = ((filled - node_mean) / std).astype(np.float32)
 
         edge_index = adjacency_to_edge_index((adj > 0).astype(np.float32))
         self.edge_index = edge_index
         self.edge_weight = torch.ones(edge_index.shape[1], dtype=torch.float32)
 
+        self.train_starts = self._starts_in_border(*self.train_border)
+        self.val_starts = self._starts_in_border(*self.val_border)
+        self.test_starts = self._starts_in_border(*self.test_border)
+        if (
+            len(self.train_starts),
+            len(self.val_starts),
+            len(self.test_starts),
+        ) != (498, 51, 126) and self.past_window == 12 and self.future_window == 12 and self.stride == 1:
+            raise RuntimeError(
+                "unexpected Molène window counts "
+                f"{(len(self.train_starts), len(self.val_starts), len(self.test_starts))}; "
+                "expected 498/51/126"
+            )
+
+    def _starts_in_border(self, border1: int, border2: int) -> list[int]:
+        """Absolute start indices for stride-1 windows inside ``[border1, border2)``."""
         need = self.past_window + self.future_window
-        self.train_starts = list(range(0, max(split - need + 1, 0), self.stride))
-        self.test_starts = list(range(split, max(t_len - need + 1, 0), self.stride))
-        if not self.train_starts:
-            raise RuntimeError("No Molène train windows; check L/H/train_frac.")
-        if not self.test_starts:
-            raise RuntimeError("No Molène test windows; check L/H/train_frac.")
+        seg_len = border2 - border1
+        n_windows = seg_len - need + 1
+        if n_windows <= 0:
+            return []
+        return list(range(border1, border1 + n_windows * self.stride, self.stride))
+
+    def inverse_transform(self, standardized: np.ndarray) -> np.ndarray:
+        """Map node-standardized arrays back to °C.
+
+        Args:
+            standardized: Array with node axis at ``-2`` (``[Q,N,H]``) or broadcastable.
+
+        Returns:
+            Array in °C with the same shape.
+        """
+        mean = self.node_mean.reshape(1, -1, 1)
+        std = self.node_std.reshape(1, -1, 1)
+        return standardized * std + mean
 
     def make_episode(
         self,
         k_support: int,
+        query_split: str = "test",
         query_indices: Sequence[int] | None = None,
         max_queries: int | None = None,
         seed: int = 0,
+        units: str = "standardized",
     ) -> GraphSignalEpisode:
-        """Build one Molène episode: train windows as context, test pasts as queries.
+        """Build one Molène episode: train windows as context, split pasts as queries.
 
         Args:
-            k_support: Number of labeled train windows in the context.
-            query_indices: Optional indices into ``test_starts``; default = all (or capped).
-            max_queries: Optional cap on the number of query windows.
-            seed: RNG seed for support subsampling.
+            k_support: Number of labeled train windows (``<=0`` or ``>= n_train`` → all).
+            query_split: ``\"val\"`` or ``\"test\"``.
+            query_indices: Optional indices into the query split starts.
+            max_queries: Optional cap on query windows.
+            seed: RNG seed for support subsampling when ``K < n_train``.
+            units: ``\"standardized\"`` (model space) or ``\"celsius\"``.
 
         Returns:
-            Episode with frozen-weight transfer labels on query futures.
+            Episode tensors (futures are labels for eval / training probes).
         """
+        if query_split not in {"val", "test"}:
+            raise ValueError(f"query_split must be val|test, got {query_split}")
+        values = self.values if units == "standardized" else self.values_celsius
+        q_pool = self.val_starts if query_split == "val" else self.test_starts
+
         rng = np.random.default_rng(int(seed))
-        k = min(int(k_support), len(self.train_starts))
-        if k < 1:
-            raise ValueError("Molène transfer episodes need k_support >= 1")
-        support_starts = sorted(rng.choice(self.train_starts, size=k, replace=False).tolist())
+        n_train = len(self.train_starts)
+        if int(k_support) <= 0 or int(k_support) >= n_train:
+            support_starts = list(self.train_starts)
+        else:
+            k = int(k_support)
+            support_starts = sorted(rng.choice(self.train_starts, size=k, replace=False).tolist())
 
         if query_indices is None:
-            q_starts = list(self.test_starts)
+            q_starts = list(q_pool)
         else:
-            q_starts = [self.test_starts[i] for i in query_indices]
+            q_starts = [q_pool[i] for i in query_indices]
         if max_queries is not None and len(q_starts) > int(max_queries):
             q_starts = q_starts[: int(max_queries)]
+        if not support_starts:
+            raise ValueError("Molène transfer needs at least one support window")
+        if not q_starts:
+            raise ValueError("Molène transfer needs at least one query window")
 
         support_past: list[np.ndarray] = []
         support_future: list[np.ndarray] = []
         for t0 in support_starts:
-            past, future = _slice_window(self.values, t0, self.past_window, self.future_window)
+            past, future = _slice_window(values, t0, self.past_window, self.future_window)
             support_past.append(past)
             support_future.append(future)
 
         query_past: list[np.ndarray] = []
         query_future: list[np.ndarray] = []
         for t0 in q_starts:
-            past, future = _slice_window(self.values, t0, self.past_window, self.future_window)
+            past, future = _slice_window(values, t0, self.past_window, self.future_window)
             query_past.append(past)
             query_future.append(future)
 

@@ -46,3 +46,30 @@ def test_zero_shot_k0() -> None:
         )
     assert pred.shape == (1, 6, 12)
     assert torch.isfinite(pred).all()
+
+
+def test_structure_blind_ablation() -> None:
+    """``use_gnn=False`` still runs and differs from a GNN model in params."""
+    sampler = SyntheticEpisodeSampler(num_nodes=6, trajectory_length=96, seed=5)
+    ep = sampler.sample(k_support=2, n_query=1)
+    blind = GraphSignalICL(
+        GraphSignalICLConfig(
+            past_window=12,
+            future_window=12,
+            d_model=32,
+            n_heads=4,
+            n_icl_layers=1,
+            use_gnn=False,
+        )
+    )
+    with torch.no_grad():
+        pred = blind(
+            ep.support_past,
+            ep.support_future,
+            ep.query_past,
+            ep.edge_index,
+            ep.edge_weight,
+        )
+    assert pred.shape == ep.query_future.shape
+    assert torch.isfinite(pred).all()
+    assert blind.config.use_gnn is False

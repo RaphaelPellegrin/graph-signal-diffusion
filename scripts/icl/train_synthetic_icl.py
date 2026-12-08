@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Pretrain GraphSignalICL on synthetic ER temporal episodes.
 
-Prefer CPU / small MPS — do not contend with evo MPS jobs.
+Prefer CPU — do not contend with evo MPS jobs.
 
 Example::
 
-    python scripts/icl/train_synthetic_icl.py --device cpu --steps 200 --out artifacts/graph_signal_icl/smoke
+    PYTHONPATH=src conda run -n gsd python scripts/icl/train_synthetic_icl.py \\
+      --device cpu --steps 10000 --out artifacts/graph_signal_icl/pretrain_10k
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import matplotlib.pyplot as plt
 import torch
 from torch import nn
 
@@ -58,7 +60,7 @@ def _sample_batch(
     k_max: int,
     n_query: int,
 ) -> list[Any]:
-    """Draw a list of episodes with a shared random ``K`` in ``[k_min, k_max]``.
+    """Draw episodes with a shared random ``K`` in ``[k_min, k_max]``.
 
     Args:
         sampler: Synthetic episode factory.
@@ -72,6 +74,99 @@ def _sample_batch(
     """
     k = int(torch.randint(k_min, k_max + 1, (1,)).item())
     return [sampler.sample(k_support=k, n_query=n_query) for _ in range(batch_size)]
+
+
+def _forward_batch(model: GraphSignalICL, batch: Any) -> torch.Tensor:
+    """Run the model on each episode in a collated batch.
+
+    Args:
+        model: ICL model.
+        batch: ``EpisodeBatch`` on the model device.
+
+    Returns:
+        Predictions ``[B, Q, N, H]``.
+    """
+    preds: list[torch.Tensor] = []
+    for i in range(batch.support_past.shape[0]):
+        e = int(batch.edge_counts[i].item())
+        preds.append(
+            model(
+                batch.support_past[i],
+                batch.support_future[i],
+                batch.query_past[i],
+                batch.edge_index[i, :, :e],
+                batch.edge_weight[i, :e],
+            )
+        )
+    return torch.stack(preds, dim=0)
+
+
+@torch.no_grad()
+def eval_mae_vs_k(
+    model: GraphSignalICL,
+    sampler: SyntheticEpisodeSampler,
+    k_list: list[int],
+    n_episodes: int,
+    n_query: int,
+    device: torch.device,
+) -> dict[str, dict[str, float]]:
+    """Held-out synthetic MAE/RMSE vs support size ``K``.
+
+    Args:
+        model: Trained model.
+        sampler: Episode sampler (fresh graphs/processes).
+        k_list: Support sizes to evaluate.
+        n_episodes: Episodes per ``K``.
+        n_query: Queries per episode.
+        device: Torch device.
+
+    Returns:
+        Mapping ``str(K) -> {mae, rmse}``.
+    """
+    model.eval()
+    out: dict[str, dict[str, float]] = {}
+    for k in k_list:
+        maes: list[float] = []
+        rmses: list[float] = []
+        for _ in range(n_episodes):
+            ep = sampler.sample(k_support=int(k), n_query=n_query)
+            pred = model(
+                ep.support_past.to(device),
+                ep.support_future.to(device),
+                ep.query_past.to(device),
+                ep.edge_index.to(device),
+                ep.edge_weight.to(device),
+            )
+            tgt = ep.query_future.to(device)
+            maes.append(float(mae(pred, tgt).item()))
+            rmses.append(float(rmse(pred, tgt).item()))
+        out[str(k)] = {
+            "mae": float(sum(maes) / max(len(maes), 1)),
+            "rmse": float(sum(rmses) / max(len(rmses), 1)),
+        }
+    return out
+
+
+def _plot_curves(history: list[dict[str, float]], out_path: Path) -> None:
+    """Save a train-loss / MAE curve PNG.
+
+    Args:
+        history: Logged rows with ``step``, ``loss``, ``mae``.
+        out_path: Output PNG path.
+    """
+    if not history:
+        return
+    steps = [r["step"] for r in history]
+    fig, ax = plt.subplots(1, 2, figsize=(8, 3))
+    ax[0].plot(steps, [r["loss"] for r in history], color="#1f4e79")
+    ax[0].set_title("Train loss")
+    ax[0].set_xlabel("step")
+    ax[1].plot(steps, [r["mae"] for r in history], color="#c45c26")
+    ax[1].set_title("Train MAE")
+    ax[1].set_xlabel("step")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
@@ -103,6 +198,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         n_icl_layers=int(args.n_icl_layers),
         n_gnn_layers=int(args.n_gnn_layers),
         dropout=float(args.dropout),
+        use_gnn=not bool(args.no_gnn),
     )
     model = GraphSignalICL(config).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=1e-4)
@@ -120,26 +216,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             n_query=int(args.n_query),
         )
         batch = move_batch(collate_episodes(episodes), device)
-        preds_list: list[torch.Tensor] = []
-        for i in range(batch.support_past.shape[0]):
-            e = int(batch.edge_counts[i].item())
-            preds_list.append(
-                model(
-                    batch.support_past[i],
-                    batch.support_future[i],
-                    batch.query_past[i],
-                    batch.edge_index[i, :, :e],
-                    batch.edge_weight[i, :e],
-                )
-            )
-        pred = torch.stack(preds_list, dim=0)
+        pred = _forward_batch(model, batch)
         loss = loss_fn(pred, batch.query_future)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
-        if step % int(args.log_every) == 0 or step == 1:
+        if step % int(args.log_every) == 0 or step == 1 or step == int(args.steps):
             with torch.no_grad():
                 row = {
                     "step": float(step),
@@ -165,43 +249,32 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         },
         ckpt_path,
     )
+    _plot_curves(history, out_dir / "train_curves.png")
 
-    # Quick held-out eval: fixed K on fresh episodes.
-    model.eval()
-    eval_maes: list[float] = []
-    eval_rmses: list[float] = []
-    with torch.no_grad():
-        for _ in range(int(args.eval_episodes)):
-            ep = sampler.sample(k_support=int(args.eval_k), n_query=int(args.n_query))
-            pred_e = model(
-                ep.support_past.to(device),
-                ep.support_future.to(device),
-                ep.query_past.to(device),
-                ep.edge_index.to(device),
-                ep.edge_weight.to(device),
-            )
-            tgt = ep.query_future.to(device)
-            eval_maes.append(float(mae(pred_e, tgt).item()))
-            eval_rmses.append(float(rmse(pred_e, tgt).item()))
+    k_list = [int(x) for x in str(args.eval_k_list).split(",") if x.strip()]
+    mae_vs_k = eval_mae_vs_k(
+        model,
+        sampler,
+        k_list=k_list,
+        n_episodes=int(args.eval_episodes),
+        n_query=int(args.n_query),
+        device=device,
+    )
+    logger.info("synthetic MAE vs K: %s", json.dumps(mae_vs_k))
 
     metrics: dict[str, Any] = {
         "device": str(device),
         "steps": int(args.steps),
         "seconds": time.time() - t0,
         "checkpoint": str(ckpt_path),
-        "train_history": history,
-        "eval_k": int(args.eval_k),
-        "eval_mae_mean": float(sum(eval_maes) / max(len(eval_maes), 1)),
-        "eval_rmse_mean": float(sum(eval_rmses) / max(len(eval_rmses), 1)),
+        "use_gnn": bool(config.use_gnn),
         "num_params": int(sum(p.numel() for p in model.parameters())),
+        "config": config.__dict__,
+        "train_history": history,
+        "synthetic_mae_vs_k": mae_vs_k,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    logger.info(
-        "done: eval_mae=%.4f eval_rmse=%.4f ckpt=%s",
-        metrics["eval_mae_mean"],
-        metrics["eval_rmse_mean"],
-        ckpt_path,
-    )
+    logger.info("wrote %s and %s", ckpt_path, out_dir / "metrics.json")
     return metrics
 
 
@@ -212,27 +285,28 @@ def build_parser() -> argparse.ArgumentParser:
         Configured argument parser.
     """
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", type=str, default="artifacts/graph_signal_icl/smoke")
+    p.add_argument("--out", type=str, default="artifacts/graph_signal_icl/pretrain_10k")
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--past-window", type=int, default=12)
     p.add_argument("--future-window", type=int, default=12)
-    p.add_argument("--num-nodes", type=int, default=12)
-    p.add_argument("--trajectory-length", type=int, default=192)
+    p.add_argument("--num-nodes", type=int, default=16)
+    p.add_argument("--trajectory-length", type=int, default=224)
     p.add_argument("--k-min", type=int, default=1)
-    p.add_argument("--k-max", type=int, default=4)
+    p.add_argument("--k-max", type=int, default=8)
     p.add_argument("--n-query", type=int, default=1)
-    p.add_argument("--d-model", type=int, default=64)
+    p.add_argument("--d-model", type=int, default=96)
     p.add_argument("--n-heads", type=int, default=4)
-    p.add_argument("--n-icl-layers", type=int, default=2)
+    p.add_argument("--n-icl-layers", type=int, default=3)
     p.add_argument("--n-gnn-layers", type=int, default=2)
     p.add_argument("--dropout", type=float, default=0.1)
-    p.add_argument("--log-every", type=int, default=20)
-    p.add_argument("--eval-episodes", type=int, default=16)
-    p.add_argument("--eval-k", type=int, default=4)
+    p.add_argument("--no-gnn", action="store_true", help="Structure-blind ablation")
+    p.add_argument("--log-every", type=int, default=200)
+    p.add_argument("--eval-episodes", type=int, default=32)
+    p.add_argument("--eval-k-list", type=str, default="0,1,2,4,8")
     return p
 
 

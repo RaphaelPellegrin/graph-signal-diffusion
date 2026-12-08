@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import torch
 
+from graph_signal_diffusion.icl.collate import collate_episodes
 from graph_signal_diffusion.icl.episodes import (
     MoleneWindowBank,
     SyntheticEpisodeSampler,
     windows_nonoverlapping,
 )
-from graph_signal_diffusion.icl.collate import collate_episodes
 
 
 def test_windows_nonoverlapping() -> None:
@@ -46,18 +46,20 @@ def test_collate_episodes() -> None:
     assert batch.edge_counts.shape == (3,)
 
 
-def test_molene_bank_episode() -> None:
-    """Molène npy bank builds a train-context / test-query episode."""
-    bank = MoleneWindowBank(
-        data_dir="data/sensor/molene",
-        past_window=12,
-        future_window=12,
-        train_frac=0.7,
-        stride=12,
-    )
-    ep = bank.make_episode(k_support=4, max_queries=5, seed=0)
+def test_molene_bank_tabicl_protocol() -> None:
+    """Molène bank matches TabICL 498/51/126 windows and °C inverse."""
+    bank = MoleneWindowBank(data_dir="data/sensor/molene", past_window=12, future_window=12, stride=1)
+    assert (len(bank.train_starts), len(bank.val_starts), len(bank.test_starts)) == (498, 51, 126)
+    ep = bank.make_episode(k_support=4, query_split="test", seed=0)
     assert ep.num_nodes == 32
     assert ep.support_past.shape[0] == 4
-    assert ep.query_past.shape[0] == 5
+    assert ep.query_past.shape[0] == 126
     assert torch.isfinite(ep.support_past).all()
-    assert torch.isfinite(ep.query_future).all()
+    full = bank.make_episode(k_support=498, query_split="val", seed=0)
+    assert full.support_past.shape[0] == 498
+    assert full.query_past.shape[0] == 51
+    z = ep.query_future.numpy()
+    c = bank.inverse_transform(z)
+    assert c.shape == z.shape
+    # Rough physical range for January Brittany temps.
+    assert float(c.mean()) < 20.0
