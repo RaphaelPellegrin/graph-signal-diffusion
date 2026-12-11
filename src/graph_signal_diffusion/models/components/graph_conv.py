@@ -682,6 +682,40 @@ class _TemporalSelfAttention(nn.Module):
         return residual + attn
 
 
+def _build_temporal_depthwise_conv(
+    channels: int,
+    out_channels: int,
+    kernel_size: int,
+    dilation: int,
+    causal: bool,
+) -> nn.Conv1d:
+    """
+    Build a depthwise temporal Conv1d for one dilation branch.
+
+    Args:
+        channels: Input channel count (also the groups count).
+        out_channels: Output channel count (``channels`` or ``2 * channels`` when gated).
+        kernel_size: Temporal kernel size.
+        dilation: Temporal dilation factor (>= 1).
+        causal: When True, omit symmetric padding (left-pad applied in forward).
+
+    Returns:
+        Configured depthwise ``nn.Conv1d`` without bias.
+    """
+    if dilation < 1:
+        raise ValueError(f"dilation must be >= 1, got {dilation}")
+    padding = 0 if causal else dilation * (kernel_size // 2)
+    return nn.Conv1d(
+        in_channels=channels,
+        out_channels=out_channels,
+        kernel_size=kernel_size,
+        groups=channels,
+        padding=padding,
+        dilation=dilation,
+        bias=False,
+    )
+
+
 class TemporalDepthwiseMixer(nn.Module):
     """
     Temporal mixing block with depthwise Conv1d + norm + activation + dropout + residual.
@@ -690,6 +724,11 @@ class TemporalDepthwiseMixer(nn.Module):
     It supports both:
     - 4D inputs: (B, T, N, C)
     - 3D inputs: (B*N, T, C)
+
+    Optional ``parallel_dilations`` runs multiple depthwise branches at different
+    dilations in parallel (TCN / multi-scale temporal RF) and sums them before the
+    gated / pointwise path. Extra branches are zero-initialized so the mixer starts
+    as the primary-dilation path.
     """
 
     def __init__(
@@ -708,6 +747,7 @@ class TemporalDepthwiseMixer(nn.Module):
         attention_num_heads: int = 4,
         attention_dropout: float = 0.0,
         attention_max_timesteps: Optional[int] = None,
+        parallel_dilations: Optional[List[int]] = None,
     ):
         super().__init__()
         if kernel_size < 1:
@@ -715,9 +755,21 @@ class TemporalDepthwiseMixer(nn.Module):
         if dilation < 1:
             raise ValueError(f"dilation must be >= 1, got {dilation}")
 
+        if parallel_dilations is None:
+            branch_dilations = [dilation]
+        else:
+            branch_dilations = [int(d) for d in parallel_dilations]
+            if len(branch_dilations) < 1:
+                raise ValueError("parallel_dilations must be non-empty when provided")
+            if any(d < 1 for d in branch_dilations):
+                raise ValueError(
+                    f"All parallel_dilations must be >= 1, got {branch_dilations}"
+                )
+
         self.channels = channels
         self.kernel_size = kernel_size
-        self.dilation = dilation
+        self.dilation = branch_dilations[0]
+        self.parallel_dilations = list(branch_dilations)
         self.causal = causal
         self.use_pointwise = use_pointwise
         self.norm_type = norm_type
@@ -727,16 +779,25 @@ class TemporalDepthwiseMixer(nn.Module):
         # then applies tanh(filter) * sigmoid(gate) — the WaveNet/DiffWave
         # gated activation pattern.  A 1x1 conv projects back to channels.
         out_channels = 2 * channels if gated else channels
-        padding = 0 if causal else dilation * (kernel_size // 2)
-        self.depthwise = nn.Conv1d(
-            in_channels=channels,
-            out_channels=out_channels,
-            kernel_size=kernel_size,
-            groups=channels,
-            padding=padding,
-            dilation=dilation,
-            bias=False,
+        self.depthwise_branches = nn.ModuleList(
+            [
+                _build_temporal_depthwise_conv(
+                    channels=channels,
+                    out_channels=out_channels,
+                    kernel_size=kernel_size,
+                    dilation=branch_dilation,
+                    causal=causal,
+                )
+                for branch_dilation in branch_dilations
+            ]
         )
+        # Backward-compatible alias: single-branch callers / tests historically
+        # poked ``mixer.depthwise.weight``.
+        self.depthwise = self.depthwise_branches[0]
+        # Zero-init non-primary branches so multi-dilation starts as the
+        # primary-dilation path (identity residual + existing primary weights).
+        for branch in self.depthwise_branches[1:]:
+            nn.init.zeros_(branch.weight)
         if gated:
             # Project 2*channels back to channels after gated activation.
             self.gate_proj = nn.Conv1d(channels, channels, kernel_size=1, bias=False)
@@ -801,6 +862,34 @@ class TemporalDepthwiseMixer(nn.Module):
             return x[..., :target_t]
         return torch.nn.functional.pad(x, (0, target_t - current_t))
 
+    def _apply_depthwise_branches(self, x_seq: torch.Tensor, target_t: int) -> torch.Tensor:
+        """
+        Apply one or more depthwise temporal convolutions and sum the branches.
+
+        Args:
+            x_seq: Input sequence of shape ``(B*, C, T)`` (unpadded for non-causal;
+                for causal, left-padding is applied per branch dilation).
+            target_t: Desired output temporal length after crop/pad.
+
+        Returns:
+            Depthwise-mixed tensor of shape ``(B*, C_out, target_t)``.
+        """
+        branch_outputs: List[torch.Tensor] = []
+        for branch, branch_dilation in zip(self.depthwise_branches, self.parallel_dilations):
+            x_branch = x_seq
+            if self.causal and self.kernel_size > 1:
+                # Left-pad only: output at t depends on <= t for this dilation.
+                x_branch = torch.nn.functional.pad(
+                    x_branch,
+                    ((self.kernel_size - 1) * branch_dilation, 0),
+                )
+            x_branch = branch(x_branch)
+            x_branch = self._match_temporal_length(x_branch, target_t)
+            branch_outputs.append(x_branch)
+        if len(branch_outputs) == 1:
+            return branch_outputs[0]
+        return torch.stack(branch_outputs, dim=0).sum(dim=0)
+
     def _mix_sequence(self, x_seq: torch.Tensor) -> torch.Tensor:
         """
         Mix a 1D temporal sequence tensor.
@@ -811,14 +900,7 @@ class TemporalDepthwiseMixer(nn.Module):
             (B*, C, T)
         """
         target_t = x_seq.size(-1)
-        if self.causal and self.kernel_size > 1:
-            # Left-pad only: output at t depends on <= t.
-            x_seq = torch.nn.functional.pad(
-                x_seq,
-                ((self.kernel_size - 1) * self.dilation, 0),
-            )
-        x_seq = self.depthwise(x_seq)
-        x_seq = self._match_temporal_length(x_seq, target_t)
+        x_seq = self._apply_depthwise_branches(x_seq, target_t)
         if self.gated:
             # Depthwise grouped Conv1d emits channels ordered by group:
             # [g0_o0, g0_o1, g1_o0, g1_o1, ...]. Pair filter/gate within
@@ -961,6 +1043,7 @@ class GNN(nn.Module):
         temporal_attention_num_heads: int = 4,
         temporal_attention_dropout: float = 0.0,
         temporal_attention_max_timesteps: Optional[int] = None,
+        temporal_parallel_dilations: Optional[List[int]] = None,
         normalize: bool = False,  # Whether to apply symmetric normalization in TAGConv
         use_strided: bool = False,
         gamma: int = 2,
@@ -981,6 +1064,11 @@ class GNN(nn.Module):
         self.temporal_mixer_schedule = temporal_mixer_schedule
         self.temporal_kernel_size = temporal_kernel_size
         self.temporal_causal = temporal_causal
+        self.temporal_parallel_dilations = (
+            list(temporal_parallel_dilations)
+            if temporal_parallel_dilations is not None
+            else None
+        )
         self.use_strided = use_strided
         self.norm_type = norm_type
         self.pointwise_sparse_mode = pointwise_sparse_mode
@@ -1083,6 +1171,7 @@ class GNN(nn.Module):
                         attention_num_heads=temporal_attention_num_heads,
                         attention_dropout=temporal_attention_dropout,
                         attention_max_timesteps=temporal_attention_max_timesteps,
+                        parallel_dilations=self.temporal_parallel_dilations,
                     )
                     for dilation in temporal_dilations
                 ])
@@ -1113,6 +1202,7 @@ class GNN(nn.Module):
                     attention_num_heads=temporal_attention_num_heads,
                     attention_dropout=temporal_attention_dropout,
                     attention_max_timesteps=temporal_attention_max_timesteps,
+                    parallel_dilations=self.temporal_parallel_dilations,
                 )
 
         # Output projection

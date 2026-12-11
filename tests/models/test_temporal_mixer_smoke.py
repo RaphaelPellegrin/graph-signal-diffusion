@@ -1156,3 +1156,71 @@ def test_ugnn_cross_attention_learned_projection_backward_compat():
         )
     assert y.shape == (B, T_future, N, 1)
     assert torch.isfinite(y).all()
+
+
+def test_temporal_depthwise_mixer_parallel_dilations_smoke():
+    """Parallel multi-dilation branches preserve shape and stay finite."""
+    torch.manual_seed(0)
+    mixer = TemporalDepthwiseMixer(
+        channels=4,
+        kernel_size=3,
+        dilation=1,
+        causal=True,
+        use_pointwise=False,
+        norm_type="none",
+        parallel_dilations=[1, 2, 4],
+    )
+    assert mixer.parallel_dilations == [1, 2, 4]
+    assert len(mixer.depthwise_branches) == 3
+    # Extra branches start at zero so the mixer begins as the primary path.
+    assert torch.count_nonzero(mixer.depthwise_branches[1].weight) == 0
+    assert torch.count_nonzero(mixer.depthwise_branches[2].weight) == 0
+
+    x = torch.randn(2, 12, 3, 4)
+    y = mixer(x)
+    assert y.shape == x.shape
+    assert torch.isfinite(y).all()
+
+
+def test_temporal_depthwise_mixer_parallel_matches_single_at_init():
+    """With zero-init extras, parallel mixer matches a single-dilation mixer."""
+    torch.manual_seed(1)
+    single = TemporalDepthwiseMixer(
+        channels=2,
+        kernel_size=3,
+        dilation=1,
+        causal=True,
+        use_pointwise=False,
+        norm_type="none",
+        gated=False,
+    )
+    parallel = TemporalDepthwiseMixer(
+        channels=2,
+        kernel_size=3,
+        dilation=1,
+        causal=True,
+        use_pointwise=False,
+        norm_type="none",
+        gated=False,
+        parallel_dilations=[1, 2, 4],
+    )
+    with torch.no_grad():
+        parallel.depthwise_branches[0].weight.copy_(single.depthwise.weight)
+
+    x = torch.randn(1, 8, 2, 2)
+    torch.testing.assert_close(parallel(x), single(x), atol=1e-6, rtol=1e-6)
+
+
+def test_gnn_config_parallel_dilations_nested_mapping():
+    """Nested temporal_mixer.parallel_dilations maps onto the flat GNNConfig field."""
+    cfg = GNNConfig(
+        temporal_mixer={
+            "enabled": True,
+            "schedule": "per_block",
+            "parallel_dilations": [1, 2, 4],
+            "gated": True,
+        },
+    )
+    assert cfg.temporal_parallel_dilations == [1, 2, 4]
+    assert cfg.temporal_gated is True
+    assert cfg.use_temporal_mixer is True

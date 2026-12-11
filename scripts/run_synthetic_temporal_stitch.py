@@ -22,7 +22,7 @@ import logging
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -144,9 +144,48 @@ def build_dataset_cfg(exp: ExperimentConfig, future_window: int) -> Any:
     )
 
 
-def build_model(past_window: int, future_window: int, num_timesteps: int, base_channels: int) -> UGNN:
-    """Construct a compact U-GNN with temporal mixer for horizon ``future_window``."""
+def build_model(
+    past_window: int,
+    future_window: int,
+    num_timesteps: int,
+    base_channels: int,
+    *,
+    gated: bool = False,
+    parallel_dilations: Optional[Sequence[int]] = None,
+) -> UGNN:
+    """
+    Construct a compact U-GNN with temporal mixer for horizon ``future_window``.
+
+    Args:
+        past_window: Conditioning history length.
+        future_window: Forecast horizon (joint training target length).
+        num_timesteps: Diffusion timestep count for time embedding.
+        base_channels: UGNN base channel width.
+        gated: When True, enable WaveNet-style gated ``TemporalDepthwiseMixer``.
+        parallel_dilations: Optional intra-mixer multi-scale dilations
+            (e.g. ``(1, 2, 4)``). When set, overrides the single schedule dilation.
+
+    Returns:
+        Configured ``UGNN`` instance ready for synthetic fair-suite training.
+    """
     dilation = 1 if future_window == 1 else max(1, future_window // 2)
+    temporal_mixer: dict[str, Any] = {
+        "enabled": True,
+        "schedule": "per_block",
+        "kernel_size": 3,
+        "causal": True,
+        "use_pointwise": False,
+        "gated": bool(gated),
+        "dilations": [dilation],
+        "attention": {
+            "enabled": False,
+            "num_heads": 4,
+            "dropout": 0.0,
+            "max_timesteps": None,
+        },
+    }
+    if parallel_dilations is not None:
+        temporal_mixer["parallel_dilations"] = [int(d) for d in parallel_dilations]
     cfg = UGNNConfig(
         in_channels=1,
         out_channels=1,
@@ -158,21 +197,7 @@ def build_model(past_window: int, future_window: int, num_timesteps: int, base_c
             norm_type="layer",
             dropout=0.05,
             use_strided_conv=False,
-            temporal_mixer={
-                "enabled": True,
-                "schedule": "per_block",
-                "kernel_size": 3,
-                "causal": True,
-                "use_pointwise": False,
-                "gated": False,
-                "dilations": [dilation],
-                "attention": {
-                    "enabled": False,
-                    "num_heads": 4,
-                    "dropout": 0.0,
-                    "max_timesteps": None,
-                },
-            },
+            temporal_mixer=temporal_mixer,
         ),
         pooling_config=PoolingConfig(
             gamma=[1, 1],

@@ -274,6 +274,10 @@ class GNNConfig:
     temporal_attention_dropout: float = 0.0
     temporal_attention_max_timesteps: Optional[int] = None
     temporal_dilations: Optional[List[int]] = None
+    # Intra-mixer multi-scale branches (TCN-style). When set, each
+    # TemporalDepthwiseMixer runs these dilations in parallel and sums them;
+    # the schedule ``temporal_dilations`` primary value is ignored per mixer.
+    temporal_parallel_dilations: Optional[List[int]] = None
     pointwise_sparse_mode: Literal['off', 'auto', 'on'] = 'auto'
     pointwise_sparse_threshold: float = 0.75
     # Optional grouped override; when provided, values here are mapped into the
@@ -289,6 +293,9 @@ class GNNConfig:
             causal = _cfg_map_get(temporal_mixer_cfg, 'causal', None)
             use_pointwise = _cfg_map_get(temporal_mixer_cfg, 'use_pointwise', None)
             dilations = _cfg_map_get(temporal_mixer_cfg, 'dilations', None)
+            parallel_dilations = _cfg_map_get(
+                temporal_mixer_cfg, 'parallel_dilations', None
+            )
 
             if schedule is None and enabled is not None:
                 schedule = 'per_layer' if bool(enabled) else 'off'
@@ -332,6 +339,8 @@ class GNNConfig:
                     self.temporal_attention_max_timesteps = int(max_ts)
             if dilations is not None:
                 self.temporal_dilations = list(dilations)
+            if parallel_dilations is not None:
+                self.temporal_parallel_dilations = [int(d) for d in parallel_dilations]
 
         if self.temporal_attention_num_heads < 1:
             raise ValueError(
@@ -359,6 +368,16 @@ class GNNConfig:
             raise ValueError(
                 f"max_gnn_stride must be >= 1 when set, got {self.max_gnn_stride}."
             )
+        if self.temporal_parallel_dilations is not None:
+            if len(self.temporal_parallel_dilations) < 1:
+                raise ValueError(
+                    "temporal_parallel_dilations must be non-empty when provided."
+                )
+            if any(int(d) < 1 for d in self.temporal_parallel_dilations):
+                raise ValueError(
+                    "All temporal_parallel_dilations must be >= 1, "
+                    f"got {self.temporal_parallel_dilations}."
+                )
 
 
 @dataclass
@@ -1095,6 +1114,7 @@ class EncoderBlock(nn.Module):
             temporal_attention_dropout=gnn_config.temporal_attention_dropout,
             temporal_attention_max_timesteps=gnn_config.temporal_attention_max_timesteps,
             temporal_dilations=gnn_config.temporal_dilations,
+            temporal_parallel_dilations=gnn_config.temporal_parallel_dilations,
             pointwise_sparse_mode=gnn_config.pointwise_sparse_mode,
             pointwise_sparse_threshold=gnn_config.pointwise_sparse_threshold,
         )
@@ -1600,6 +1620,7 @@ class DecoderBlock(nn.Module):
             temporal_attention_dropout=gnn_config.temporal_attention_dropout,
             temporal_attention_max_timesteps=gnn_config.temporal_attention_max_timesteps,
             temporal_dilations=gnn_config.temporal_dilations,
+            temporal_parallel_dilations=gnn_config.temporal_parallel_dilations,
             pointwise_sparse_mode=gnn_config.pointwise_sparse_mode,
             pointwise_sparse_threshold=gnn_config.pointwise_sparse_threshold,
         )
@@ -2553,6 +2574,7 @@ class UGNN(nn.Module):
                         or len(config.gnn_config.temporal_dilations) == self.num_bottleneck_layers)
                     else None
                 ),
+                temporal_parallel_dilations=config.gnn_config.temporal_parallel_dilations,
                 pointwise_sparse_mode=config.gnn_config.pointwise_sparse_mode,
                 pointwise_sparse_threshold=config.gnn_config.pointwise_sparse_threshold,
             )
